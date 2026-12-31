@@ -1,5 +1,6 @@
 """Snapshot unreviewed works and process one edition at a time in the AI worker."""
 
+import os
 import requests
 import re
 import threading
@@ -16,10 +17,15 @@ import providers
 PLAN = """
 WITH ranked AS (
  SELECT w.id work_id, w.title, e.id edition_id, e.public_date,
-        length(trim(d.abstract)) >= 100 ready,
+        coalesce(d.citations, 0) citations,
+        (EXISTS (SELECT 1 FROM paper_pdf pp WHERE pp.edition_id=e.id)) has_pdf,
+        (length(trim(d.abstract)) >= 100 OR EXISTS (SELECT 1 FROM paper_pdf pp WHERE pp.edition_id=e.id)) ready,
         row_number() over(partition by w.id order by
+            (EXISTS (SELECT 1 FROM paper_pdf pp WHERE pp.edition_id=e.id)) desc,
             (length(trim(d.abstract))>=100) desc,
-            (e.kind in ('journal','conference')) desc,e.public_date desc,e.id desc) as n
+            (e.kind in ('journal','conference')) desc,
+            coalesce(d.citations, 0) desc,
+            e.public_date desc,e.id desc) as n
  FROM work w JOIN edition e ON w.id=e.work_id JOIN details d ON d.id=e.id
  WHERE w.merged_into is null and e.status='active'
  AND NOT EXISTS (
@@ -27,8 +33,7 @@ WITH ranked AS (
     WHERE other.work_id=w.id and a.kind='review')
 )
 SELECT * FROM ranked WHERE n=1
-ORDER BY ready DESC, (lower(title) like '%diffusion%' or title like '%扩散%') DESC,
-         public_date DESC, work_id
+ORDER BY has_pdf DESC, ready DESC, citations DESC, public_date DESC, work_id
 """
 active = set()
 guard = threading.Lock()
@@ -90,7 +95,34 @@ def finish_if_idle(con, rid):
     )
 
 
-def control(action, run_id=None):
+def _plan_rows(con, topic_ids=None):
+    if not topic_ids:
+        return db.rows(con, PLAN)
+    placeholders = ",".join("?" for _ in topic_ids)
+    scoped_sql = f"""
+    WITH ranked AS (
+     SELECT w.id work_id, w.title, e.id edition_id, e.public_date,
+            coalesce(d.citations, 0) citations,
+            length(trim(d.abstract)) >= 100 ready,
+            row_number() over(partition by w.id order by
+                (length(trim(d.abstract))>=100) desc,
+                (e.kind in ('journal','conference')) desc,
+                coalesce(d.citations, 0) desc,
+                e.public_date desc,e.id desc) as n
+     FROM work w JOIN edition e ON w.id=e.work_id JOIN details d ON d.id=e.id
+     WHERE w.merged_into is null and e.status='active'
+     AND EXISTS (SELECT 1 FROM tags tg WHERE tg.work_id=w.id AND tg.feed_id IN ({placeholders}))
+     AND NOT EXISTS (
+        SELECT 1 FROM edition other JOIN assessment a ON a.edition_id=other.id
+        WHERE other.work_id=w.id and a.kind='review')
+    )
+    SELECT * FROM ranked WHERE n=1
+    ORDER BY ready DESC, citations DESC, public_date DESC, work_id
+    """
+    return db.rows(con, scoped_sql, *topic_ids)
+
+
+def control(action, run_id=None, topic_ids=None):
     with db.database() as con:
         con.execute("BEGIN IMMEDIATE")
         last = con.execute(
@@ -99,9 +131,9 @@ def control(action, run_id=None):
         if action == "start":
             if last and last["state"] != "finished":
                 raise api.Problem("已有进行中的批次")
-            plan = db.rows(con, PLAN)
+            plan = _plan_rows(con, topic_ids)
             if not plan:
-                raise api.Problem("没有尚未分析的有效论文")
+                raise api.Problem("当前范围没有尚未分析的有效论文")
             now = db.now()
             rid = con.execute(
                 "insert into batch_run(state,created) values('running',?)", (now,)
@@ -216,6 +248,35 @@ def obsolete(con, t):
     )
 
 
+def auto_enqueue_if_needed():
+    """Automatically enqueue newly collected unreviewed works when auto-summary is enabled and no batch is paused/running."""
+    with db.database() as con:
+        con.execute("BEGIN IMMEDIATE")
+        cfg = api.public(con)
+        if not cfg["enabled"] or cfg["used"] >= cfg["daily"]:
+            return None
+        last = con.execute(
+            "SELECT * FROM batch_run ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if last and last["state"] in ("running", "paused"):
+            return None
+        # Only enqueue papers that have cached PDF or sufficient abstract ready for AI summary
+        plan = [r for r in db.rows(con, PLAN) if r["ready"]]
+        if not plan:
+            return None
+        now = db.now()
+        rid = con.execute(
+            "insert into batch_run(state,created,reason) values('running',?,'自动总结库内未评估论文')",
+            (now,),
+        ).lastrowid
+        con.executemany(
+            """insert into batch_task(batch_id,work_id,edition_id,state,updated)
+            values(?,?,?,'queued',?)""",
+            [(rid, p["work_id"], p["edition_id"], now) for p in plan],
+        )
+        return rid
+
+
 def process(t):
     with exclusive(t["work_id"]):
         with db.database() as con:
@@ -223,7 +284,42 @@ def process(t):
                 resolve(con, t, "skipped", "已有报告或论文状态发生变化")
                 return
             item = engine.paper(con, t["edition_id"])
-        if len(item["abstract"].strip()) < 100:
+            pdf_row = con.execute(
+                "select rel_path from paper_pdf where edition_id=?", (t["edition_id"],)
+            ).fetchone()
+            auto_row = con.execute(
+                "select auto_download_oa from automation_config where id=1"
+            ).fetchone()
+            auto_oa = bool(auto_row and auto_row["auto_download_oa"])
+        cached_source = None
+        cached_level = None
+        if not pdf_row and auto_oa and not os.getenv("RP_TEST"):
+            has_oa_hint = (
+                (item.get("edition_key") or "").startswith("arxiv:")
+                or bool(item.get("pdf"))
+            )
+            if has_oa_hint:
+                try:
+                    import paper_reader as reader
+
+                    reader.prepare_pdf(t["edition_id"], force_download=True)
+                    with db.database() as con:
+                        pdf_row = con.execute(
+                            "select rel_path from paper_pdf where edition_id=?",
+                            (t["edition_id"],),
+                        ).fetchone()
+                except Exception:
+                    pdf_row = None
+        if pdf_row:
+            try:
+                import paper_reader as reader
+
+                pfile = reader._resolve_media(pdf_row["rel_path"])
+                if pfile.exists():
+                    cached_source, cached_level = engine.pages(pfile.read_bytes())
+            except Exception:
+                cached_source = None
+        if cached_source is None and len(item["abstract"].strip()) < 100:
             result = lookup(item)
             with db.database() as con:
                 con.execute("BEGIN IMMEDIATE")
@@ -237,7 +333,7 @@ def process(t):
                 item = engine.paper(con, t["edition_id"])
                 if len(item["abstract"].strip()) < 100:
                     resolve(
-                        con, t, "missing", "未找到足够的公开摘要，请补充 PDF 或稍后重试"
+                        con, t, "missing", "未找到足够的公开摘要，请下载 PDF 或稍后重试"
                     )
                     return
         with db.database() as con:
@@ -245,7 +341,11 @@ def process(t):
                 raise api.Deferred("已暂停")
             cfg = api.settings(con)
             cfg["task_id"] = t["id"]
-        obj = engine.analyze(item, cfg, "batch")
+        obj = (
+            engine.analyze(item, cfg, "batch", cached_source, cached_level)
+            if cached_source is not None
+            else engine.analyze(item, cfg, "batch")
+        )
         with db.database() as con:
             con.execute("begin immediate")
             if obsolete(con, t):

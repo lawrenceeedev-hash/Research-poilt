@@ -41,12 +41,7 @@ async function build() {
   if (process.platform !== "win32" || process.arch !== "x64")
     throw Error("Use Windows x64");
   makeIcon();
-  require("esbuild").buildSync({
-    entryPoints: ["ui.tsx"],
-    bundle: true,
-    minify: true,
-    outfile: "web/app.js",
-  });
+  require("../scripts/build.cjs");
   const electron = require("electron");
   if (!fs.existsSync(".build/python.zip")) {
     fs.mkdirSync(".build", { recursive: true });
@@ -124,6 +119,9 @@ async function build() {
     "web",
     "app.py",
     "db.py",
+    "domain_profiles.py",
+    "trackers.py",
+    "paper_reader.py",
     "library.py",
     "analysis_engine.py",
     "model_api.py",

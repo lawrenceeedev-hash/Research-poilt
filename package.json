@@ -1,17 +1,23 @@
 {
   "dependencies": {
+    "@types/dompurify": "^3.0.5",
+    "@types/katex": "^0.16.8",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "dompurify": "^3.5.2",
     "esbuild": "^0.28.2",
+    "katex": "^0.19.5",
     "lucide-react": "^1.96.0",
+    "marked": "^18.4.5",
+    "pdfjs-dist": "^6.5.438",
     "playwright-core": "^1.66.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^7.1.2"
   },
   "scripts": {
-    "build": "esbuild ui.tsx --bundle --minify --outfile=web/app.js",
-    "check": "tsc ui.tsx --jsx react-jsx --noEmit --skipLibCheck --target es2022 --module preserve --strict false",
+    "build": "node scripts/build.cjs",
+    "check": "tsc src/main.tsx --jsx react-jsx --noEmit --skipLibCheck --target es2022 --module preserve --strict false",
     "start": "electron .",
     "desktop": "node desktop/build.cjs",
     "smoke": "node smoke.cjs"

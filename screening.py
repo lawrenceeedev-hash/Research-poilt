@@ -20,7 +20,7 @@ def changed():
     signal.set()
 
 
-def stage(con, item, provider, feeds, notify, query=""):
+def stage(con, item, provider, feeds, notify, query="", direct=False):
     import library
 
     if not item.get("title") or not item.get("key"):
@@ -29,10 +29,13 @@ def stage(con, item, provider, feeds, notify, query=""):
     known = con.execute(
         "select work_id from edition where edition_key=?", (key,)
     ).fetchone()
-    if known:
-        return library.store(
+    if known or direct:
+        wid = library.store(
             con, item, provider, feeds, db.rows(con, "select * from watch"), notify
         )
+        if direct:
+            changed()
+        return wid
     row = con.execute("select * from candidate where key=?", (key,)).fetchone()
     records = json.loads(row["records"]) if row else {}
     old = records.get(provider, {})
@@ -162,16 +165,22 @@ def worker(stop):
                 cfg = api.public(con)
                 task = con.execute(
                     """select key from candidate where state='queued'
-                   order by (query<>'') desc,(lower(title) like '%diffusion%') desc,created limit 1"""
+                   order by (query<>'') desc,created limit 1"""
                 ).fetchone()
             if cfg["enabled"] and cfg["used"] < cfg["daily"] and task:
                 with worker_lock:
                     process(task[0])
                 stop.wait(1)
                 continue
-            if cfg["used"] < cfg["daily"] and backfill.step(changed):
-                stop.wait(1)
-                continue
+            if cfg["used"] < cfg["daily"]:
+                if backfill.step(changed):
+                    stop.wait(1)
+                    continue
+                if cfg["enabled"] and backfill.auto_enqueue_if_needed():
+                    changed()
+                    if backfill.step(changed):
+                        stop.wait(1)
+                        continue
         except Exception:
             # Back off after a failed model call, leaving the item visible for retry.
             stop.wait(45)
@@ -182,7 +191,13 @@ def worker(stop):
 def run(b):
     op = b["op"]
     if op == "batch":
-        run_id = backfill.control(b["action"], b.get("id"))
+        topic_ids = None
+        if b.get("topic_id"):
+            import library
+
+            with db.database() as con:
+                topic_ids = library.descendant_topic_ids(con, int(b["topic_id"]))
+        run_id = backfill.control(b["action"], b.get("id"), topic_ids=topic_ids)
         changed()
         return run_id
     if op == "code":

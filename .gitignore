@@ -9,6 +9,8 @@ node_modules/
 ui-check.png
 dist/
 .build/
+desktop-dotnet/bin/
+desktop-dotnet/obj/
 # Local desktop artifacts and temporary smoke-test files
 *.bak
 live.*
